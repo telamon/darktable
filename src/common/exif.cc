@@ -31,12 +31,14 @@
 
 #include <array>
 #include <cassert>
+#include <cstdint>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 // avoid error reported when including exiv2.hpp on macOS (XCode 15.2)
 #pragma GCC diagnostic push
@@ -110,6 +112,62 @@ static const struct dt_model_cropfactor dt_cropfactors[] = {
 
 // Persistent list of Exiv2 tags. Set up in dt_init().
 static GList *exiv2_taglist = NULL;
+
+// rawprepare params blob layout in history/XMP:
+// 4x uint32 crop, 4x uint16 black levels, uint32 white point, uint32 flat field mode.
+#define RAWPREPARE_PARAMS_BLOB_MIN_SIZE 32
+#define RAWPREPARE_BLACK_OFFSET 16
+#define RAWPREPARE_WHITE_OFFSET 24
+
+static inline uint16_t _dt_read_le_u16(const uint8_t *p)
+{
+  return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline uint32_t _dt_read_le_u32(const uint8_t *p)
+{
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline void _dt_write_le_u32(uint8_t *p, const uint32_t v)
+{
+  p[0] = (uint8_t)(v & 0xffu);
+  p[1] = (uint8_t)((v >> 8) & 0xffu);
+  p[2] = (uint8_t)((v >> 16) & 0xffu);
+  p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static gboolean _dt_sanitize_rawprepare_params_blob(uint8_t *params,
+                                                    const int params_len,
+                                                    const uint32_t fallback_white,
+                                                    uint32_t *old_white_out,
+                                                    uint32_t *new_white_out)
+{
+  if(!params || params_len < RAWPREPARE_PARAMS_BLOB_MIN_SIZE) return FALSE;
+
+  const uint16_t black0 = _dt_read_le_u16(params + RAWPREPARE_BLACK_OFFSET + 0);
+  const uint16_t black1 = _dt_read_le_u16(params + RAWPREPARE_BLACK_OFFSET + 2);
+  const uint16_t black2 = _dt_read_le_u16(params + RAWPREPARE_BLACK_OFFSET + 4);
+  const uint16_t black3 = _dt_read_le_u16(params + RAWPREPARE_BLACK_OFFSET + 6);
+  const uint16_t max_black = MAX(MAX(black0, black1), MAX(black2, black3));
+  const uint32_t white = _dt_read_le_u32(params + RAWPREPARE_WHITE_OFFSET);
+
+  if(white > max_black) return FALSE;
+
+  uint32_t new_white = fallback_white;
+  if(new_white <= max_black)
+    new_white = (max_black < 16383u)
+      ? 16383u
+      : ((max_black < UINT16_MAX) ? (uint32_t)max_black + 1u : UINT16_MAX);
+
+  if(new_white == white) return FALSE;
+
+  _dt_write_le_u32(params + RAWPREPARE_WHITE_OFFSET, new_white);
+
+  if(old_white_out) *old_white_out = white;
+  if(new_white_out) *new_white_out = new_white;
+  return TRUE;
+}
 
 static const char *_get_exiv2_type(const int type)
 {
@@ -4619,6 +4677,7 @@ static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
                                 int history_end)
 {
   sqlite3_stmt *stmt;
+  uint32_t fallback_raw_white = 0;
 
   // Masks:
   char key[1024];
@@ -4722,7 +4781,31 @@ static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
 
     if(!operation) continue; // no op is fatal.
 
-    char *params = dt_exif_xmp_encode((const unsigned char *)params_blob, params_len, NULL);
+    const unsigned char *params_data = (const unsigned char *)params_blob;
+    std::vector<unsigned char> sanitized_rawprepare;
+    if(params_data
+       && !strcmp(operation, "rawprepare")
+       && params_len >= RAWPREPARE_PARAMS_BLOB_MIN_SIZE)
+    {
+      sanitized_rawprepare.resize(params_len);
+      memcpy(sanitized_rawprepare.data(), params_data, params_len);
+      uint32_t old_white = 0;
+      uint32_t new_white = 0;
+      if(_dt_sanitize_rawprepare_params_blob(sanitized_rawprepare.data(),
+                                             params_len,
+                                             fallback_raw_white,
+                                             &old_white,
+                                             &new_white))
+      {
+        params_data = sanitized_rawprepare.data();
+        dt_print(DT_DEBUG_ALWAYS,
+                 "[dt_exif_xmp_write] sanitized invalid rawprepare white point for image"
+                 " id=%d while writing XMP: %u -> %u",
+                 imgid, (unsigned)old_white, (unsigned)new_white);
+      }
+    }
+
+    char *params = dt_exif_xmp_encode(params_data, params_len, NULL);
 
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:num", num);

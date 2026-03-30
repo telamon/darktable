@@ -261,6 +261,13 @@ const model_map_t modelMap[] = {
   },
   {
     .exif_make = "Canon",
+    .exif_model = "Canon EOS R50 V",
+    .clean_make = "Canon",
+    .clean_model = "EOS R50 V",
+    .clean_alias = "EOS R50 V"
+  },
+  {
+    .exif_make = "Canon",
     .exif_model = "Canon EOS R100",
     .clean_make = "Canon",
     .clean_model = "EOS R100",
@@ -422,17 +429,18 @@ dt_imageio_retval_t dt_imageio_open_libraw(dt_image_t *img,
   if(!g_ascii_strncasecmp("cr3", ext, 3))
     _check_libraw_missing_support(img);
 
-  // Copy white level (all linear_max[] equal single
-  // SpecularWhiteLevel for CR3, we can skip min or mean)
-  img->raw_white_point = raw->rawdata.color.linear_max[0]
-    ? raw->rawdata.color.linear_max[0]
-    :raw->rawdata.color.maximum;
-
   // Copy black level
   img->raw_black_level = raw->rawdata.color.black;
   for(size_t c = 0; c < 4; ++c)
     img->raw_black_level_separate[c] =
       raw->rawdata.color.black + raw->rawdata.color.cblack[c];
+
+  // Copy white level.
+  // For CR3, linear_max[] may carry highlight-linearity limits (very low values)
+  // and not the sensor saturation point expected by rawprepare.
+  img->raw_white_point = raw->rawdata.color.maximum
+    ? raw->rawdata.color.maximum
+    : raw->rawdata.color.linear_max[0];
 
   // AsShot WB coeffs
   for(size_t c = 0; c < 4; ++c)
